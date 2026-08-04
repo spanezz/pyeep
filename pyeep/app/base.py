@@ -96,7 +96,6 @@ class BaseApp(Hub, abc.ABC):
         self.args = args
         self.handle_sigterm_sigint = handle_sigterm_sigint
         self.main_event_queue: asyncio.Queue[AppEvent] = asyncio.Queue()
-        self.main_task_group = asyncio.TaskGroup()
 
     @classmethod
     def argparser(
@@ -153,7 +152,7 @@ class BaseApp(Hub, abc.ABC):
         Initialize the application.
 
         This is called by main() after calling __aenter__ on
-        self.main_task_group, so this method can register new tasks with the
+        self.task_group, so this method can register new tasks with the
         node.
         """
         self.setup_logging()

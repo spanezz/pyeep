@@ -11,9 +11,16 @@ from types import GenericAlias, UnionType
 from typing import Any, override, Unpack
 
 import pydantic
-from prompt_toolkit import Application, PromptSession, application, widgets
+from prompt_toolkit import (
+    Application,
+    PromptSession,
+    application,
+    widgets,
+    print_formatted_text,
+)
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.completion import WordCompleter
+from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
 from prompt_toolkit.layout import containers, controls
 from prompt_toolkit.layout.layout import Layout
@@ -24,6 +31,22 @@ from pyeep.app.base import AppEventShutdown, BaseAppArgs
 from pyeep.app.client import ClientApp
 
 type AsyncCmdHandler = Callable[..., Awaitable[None]]
+
+style = Style(
+    [
+        ("input-field", "bg:#000000 #ffffff"),
+        ("error", "#dd0000"),
+        ("log-time", "#7777ff"),
+        ("log-path", "#bbbbbb"),
+        ("log-name", "#77cccc"),
+        ("log-level-notset", "#555555"),
+        ("log-level-debug", "#00aa00"),
+        ("log-level-info", "#77aa00"),
+        ("log-level-warning", "#cccc00"),
+        ("log-level-error", "#dd0000"),
+        ("log-level-critical", "#dd0000 bold"),
+    ]
+)
 
 
 class AsyncCmdQuit(BaseException):
@@ -171,11 +194,19 @@ class AsyncCmd(abc.ABC):
 class PromptSessionAsyncCmd(AsyncCmd):
     """Concrete AsyncCmd based on PromptSession."""
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, handler_object: object | None = None) -> None:
+        super().__init__(handler_object=handler_object)
         self.session: PromptSession[str] = PromptSession(
-            completer=WordCompleter(list(self.commands.keys()))
+            completer=WordCompleter(list(self.commands.keys())),
+            style=style,
         )
+
+    def print(self, line: list[tuple[str, str]] | None = None) -> None:
+        """Print formatted text to the terminal."""
+        if line is None:
+            print_formatted_text()
+        else:
+            print_formatted_text(FormattedText(line), style=style)
 
     @override
     async def prompt_user(self) -> str:
@@ -249,22 +280,6 @@ class ApplicationAsyncCmd(AsyncCmd):
             "Pressing Ctrl-Q or Ctrl-C will exit the user interface."
             event.app.exit()
 
-        style = Style(
-            [
-                ("input-field", "bg:#000000 #ffffff"),
-                ("error", "#dd0000"),
-                ("log-time", "#7777ff"),
-                ("log-path", "#bbbbbb"),
-                ("log-name", "#77cccc"),
-                ("log-level-notset", "#555555"),
-                ("log-level-debug", "#00aa00"),
-                ("log-level-info", "#77aa00"),
-                ("log-level-warning", "#cccc00"),
-                ("log-level-error", "#dd0000"),
-                ("log-level-critical", "#dd0000 bold"),
-            ]
-        )
-
         self.application: Application[str] = Application(
             layout=layout,
             key_bindings=kb,
@@ -316,6 +331,40 @@ class ApplicationAsyncCmd(AsyncCmd):
     @override
     async def async_cmdloop(self) -> None:
         await self.application.run_async()
+
+
+class PromptToolkitLogHandler(logging.Handler):
+    """Log handler for colored log output."""
+
+    @override
+    def emit(self, record: logging.LogRecord) -> None:
+        message = self.format(record)
+
+        time = (
+            "class:log-time",
+            tm.strftime("%H:%M:%S", tm.localtime(record.created)),
+        )
+        logname = ("class:log-name", record.name)
+        fname = ("class:log-path", f"{record.filename}:{record.lineno}")
+        level_name = record.levelname
+        level = (f"class:log-level-{level_name.lower()}", level_name)
+
+        print_formatted_text(
+            FormattedText(
+                [
+                    time,
+                    ("", " "),
+                    logname,
+                    ("", " "),
+                    fname,
+                    ("", " "),
+                    level,
+                    ("", " "),
+                    ("", message),
+                ]
+            ),
+            style=style,
+        )
 
 
 class ApplicationAsyncCmdLogHandler(logging.Handler):
@@ -434,6 +483,89 @@ class ApplicationAsyncCmdClientApp(ClientApp):
                 )
         elif (handler := self.interface.commands.get(arg)) is None:
             self.interface.term.add_line(
+                [("class:error", f"Command {arg!r} not found.")]
+            )
+        else:
+            await self.interface.print_usage(handler)
+
+
+class PromptSessionClientApp(ClientApp):
+    """Client App with an ApplicationAsyncCmd interface."""
+
+    def __init__(self, **kwargs: Unpack[BaseAppArgs]) -> None:
+        super().__init__(**kwargs)
+        self.interface = PromptSessionAsyncCmd(handler_object=self)
+
+    @override
+    @classmethod
+    def argparser(
+        cls, description: str | None = None
+    ) -> argparse.ArgumentParser:
+        parser = super().argparser(description)
+        parser.add_argument(
+            "--logfile", type=Path, help="Write logs to this file, too."
+        )
+        return parser
+
+    @override
+    def setup_logging(self) -> None:
+        """Set up the logging module for this application."""
+        FORMAT = "%(name)s %(message)s"
+        if self.args.debug:
+            log_level = logging.DEBUG
+        elif self.args.verbose:
+            log_level = logging.INFO
+        else:
+            log_level = logging.WARN
+
+        handlers: list[logging.Handler] = [PromptToolkitLogHandler()]
+        if self.args.logfile:
+            handlers.append(logging.FileHandler(self.args.logfile))
+
+        logging.basicConfig(level=log_level, handlers=handlers, format=FORMAT)
+
+    async def main_welcome_user(self) -> None:
+        """Show a user welcome when the app is started."""
+        await self.cmd_help(None)
+        print_formatted_text()
+
+    async def main_cmd_task(self) -> None:
+        """Main user interface event loop."""
+        await self.main_welcome_user()
+        await self.interface.async_cmdloop()
+        await self.main_event_queue.put(AppEventShutdown("User quit"))
+
+    @override
+    async def init(self) -> None:
+        await super().init()
+        await self.start_task(self.main_cmd_task())
+
+    async def cmd_quit(self) -> None:
+        """Quit the program."""
+        raise AsyncCmdQuit()
+
+    async def cmd_help(self, arg: str | None) -> None:
+        """Show available commands."""
+        handler: AsyncCmdHandler | None
+        if arg is None:
+            self.interface.print(
+                [
+                    ("", "Welcome to "),
+                    ("bold", self.name),
+                    ("", ". Commands available:"),
+                ]
+            )
+            self.interface.print()
+            for name, handler in sorted(self.interface.commands.items()):
+                if handler.__doc__ is None:
+                    summary = "Description not available."
+                else:
+                    summary = handler.__doc__.strip().split("\n", 1)[0].strip()
+                self.interface.print(
+                    [("", "* "), ("bold", name), ("", ": "), ("", summary)]
+                )
+        elif (handler := self.interface.commands.get(arg)) is None:
+            print_formatted_text(
                 [("class:error", f"Command {arg!r} not found.")]
             )
         else:
