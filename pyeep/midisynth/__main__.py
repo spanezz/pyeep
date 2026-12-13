@@ -70,10 +70,10 @@ class MidiSynth(ApplicationAsyncCmdClientApp):
                         messages=evt.messages,
                     )
                 )
-                # for idx, msg in enumerate(evt.messages, start=1):
-                #     self.log.info(
-                #         "MIDI event %d/%d: %s", idx, len(evt.messages), msg
-                #     )
+                for idx, msg in enumerate(evt.messages, start=1):
+                    self.log.info(
+                        "MIDI event %d/%d: %s", idx, len(evt.messages), msg
+                    )
             case _:
                 await super().main_process_event(evt)
 

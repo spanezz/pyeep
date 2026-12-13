@@ -38,6 +38,9 @@ class PhaseAccumulator:
         self.rate = rate
         self.phase: float = 0.0
 
+    def set(self, phase: float) -> None:
+        self.phase = phase
+
     def advance(self, frames: int, freq: float) -> None:
         """
         Advance the phase.

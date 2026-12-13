@@ -18,8 +18,16 @@ log = logging.getLogger(__name__)
 
 class Animator[T](abc.ABC):
     """
-    Run an animation using GLib timers, notifying each new value using a
-    callback function
+    Run one or more animations.
+
+    An ``Animations`` instance is used to hold multiple animations running
+    concurrently, mixing their outputs.
+
+    The main interface is an async generator that generates new values at the
+    right times.
+
+    Use ``add_at_next_tick`` to add a new animation to the running ones. Whan
+    an animation returns None instead of a value, it is removed.
     """
 
     def __init__(self, name: str, frame_duration_ns: int) -> None:

@@ -2,6 +2,8 @@ import abc
 import logging
 from typing import override
 
+import numpy
+
 from pyeep.models.color import Color
 from pyeep.models.primitive import Primitive
 
@@ -25,7 +27,15 @@ class AnimationPrimitive[T](Primitive, abc.ABC):
 
 
 class Animations[T](Animation[T]):
-    """Group of animations running together."""
+    """
+    Group of animations running together.
+
+    The outputs of all animations are mixed together into a single value per
+    tick.
+
+    When an animation returns None instead of a value, it is removed from the
+    group.
+    """
 
     def __init__(self, zero: T) -> None:
         """
