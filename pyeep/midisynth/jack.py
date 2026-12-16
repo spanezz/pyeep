@@ -3,6 +3,7 @@ import asyncio
 import logging
 import threading
 from typing import override
+from warnings import warn
 
 import jack
 
@@ -154,23 +155,23 @@ class JackClient:
                 self.remove_handler(evt.handler)
 
 
-class MIDIHandler(abc.ABC):
+class MIDIInputHandler(abc.ABC):
     """Handler that processes incoming MIDI messages."""
 
     def __init__(self, *, name: str) -> None:
         """
-        Initialize a MIDIHandler.
+        Initialize a MIDIOutputHandler.
 
         :param name: name to use to identify the handler
         """
         self.name = name
 
-    def register(self, midi_input: "MIDIInput") -> None:
+    def register_input(self, midi_input: "MIDIInput") -> None:
         """Set the MIDI input when this handler is registered."""
         self.midi_input = midi_input
 
     @abc.abstractmethod
-    def midi_process(self, messages: list[MIDIMessage]) -> None:
+    def midi_process_input(self, messages: list[MIDIMessage]) -> None:
         """
         Process an incoming MIDI message.
 
@@ -178,28 +179,98 @@ class MIDIHandler(abc.ABC):
         """
 
 
+class MIDIHandler(MIDIInputHandler):
+    """Legacy interface, now renamed to MIDIInputHandler."""
+
+    def __init__(self, *, name: str) -> None:
+        super().__init__(name=name)
+        warn("Use MIDIInputHandler instead", DeprecationWarning, stacklevel=2)
+
+    @abc.abstractmethod
+    def midi_process(self, messages: list[MIDIMessage]) -> None:
+        """Legacy interface."""
+
+    @override
+    def midi_process_input(self, messages: list[MIDIMessage]) -> None:
+        """Compatibility interface."""
+        warn(
+            "Use MIDIInputHandler.midi_process_input",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.midi_process(messages)
+
+    def register(self, midi_input: "MIDIInput") -> None:
+        super().register_input(midi_input)
+
+    @override
+    def register_input(self, midi_input: "MIDIInput") -> None:
+        """Compatibility interface."""
+        warn(
+            "Use MIDIInputHandler.midi_process_input",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.register(midi_input)
+
+
 class MIDIInput(JackHandler):
     """JACK handler dispatching MIDI input."""
 
-    def __init__(self, name: str = "MIDI input") -> None:
+    def __init__(
+        self, name: str = "MIDI input", connect_all_ports: bool | None = None
+    ) -> None:
         """
-        Initialize a MIDI input.
+        Initialize a MIDI input port.
 
         :param name: Pyeep JackHandler name.
         """
         super().__init__(name=name)
+        self.connect_all_ports: bool
+        if connect_all_ports is None:
+            warn(
+                "Please use connect_all_ports=False,"
+                " as it will become the new default",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            self.connect_all_ports = True
+        else:
+            self.connect_all_ports = connect_all_ports
 
     @override
     def register(self, client: "JackClient") -> None:
         super().register(client)
-        self.inport = self.jack_client.midi_inports.register(self.name)
-        self.midi_handlers: set[MIDIHandler] = set()
+        self.port = self.jack_client.midi_inports.register(self.name)
+        self.midi_handlers: set[MIDIInputHandler] = set()
         self.midi_handlers_lock = threading.Lock()
+        if self.connect_all_ports:
+            self.connect_to_all()
+
+    def connect_to(self, port_name: str) -> bool:
+        """
+        Try to connect this input to the named port.
+
+        :returns: True if the port was found and connected, False otherwise
+        """
+        output_port: jack.MidiPort | None = None
+        for port in self.jack_client.get_ports(is_midi=True, is_output=True):
+            if port.shortname == port_name:
+                assert isinstance(port, jack.MidiPort)
+                output_port = port
+                break
+        if output_port is None:
+            return False
+        self.jack_client.connect(output_port, self.port)
+        return True
+
+    def connect_to_all(self) -> None:
+        """Try to connect to all available MIDI output ports."""
         # Connect to all midi output ports
         for port in self.jack_client.get_ports(is_midi=True, is_output=True):
-            self.jack_client.connect(port, self.inport)
+            self.jack_client.connect(port, self.port)
 
-    def add_handler(self, handler: MIDIHandler) -> None:
+    def add_handler(self, handler: MIDIInputHandler) -> None:
         """
         Add a MIDI handler to be called in the JACK process function.
 
@@ -208,10 +279,10 @@ class MIDIInput(JackHandler):
         """
         with self.midi_handlers_lock:
             if handler not in self.midi_handlers:
-                handler.register(self)
+                handler.register_input(self)
                 self.midi_handlers.add(handler)
 
-    def remove_handler(self, handler: MIDIHandler) -> None:
+    def remove_handler(self, handler: MIDIInputHandler) -> None:
         """
         Remove a MIDI handler.
 
@@ -222,14 +293,111 @@ class MIDIInput(JackHandler):
 
     @override
     def jack_process(self, frames: int) -> None:
-        assert hasattr(self.inport, "incoming_midi_events")
+        assert hasattr(self.port, "incoming_midi_events")
         messages: list[MIDIMessage] = []
         frame_time = self.jack_client.last_frame_time
-        for offset, indata in self.inport.incoming_midi_events():
+        for offset, indata in self.port.incoming_midi_events():
             messages.append(MIDIMessage(frame_time + offset, bytes(indata)))
         if not messages:
             return
 
         with self.midi_handlers_lock:
             for handler in self.midi_handlers:
-                handler.midi_process(messages)
+                handler.midi_process_input(messages)
+
+
+class MIDIOutputHandler(abc.ABC):
+    """Handler that generates outgoing  MIDI messages."""
+
+    def __init__(self, *, name: str) -> None:
+        """
+        Initialize a MIDIOutputHandler.
+
+        :param name: name to use to identify the handler
+        """
+        self.name = name
+
+    def register_output(self, midi_output: "MIDIOutput") -> None:
+        """Set the MIDI input when this handler is registered."""
+        self.midi_output = midi_output
+
+    @abc.abstractmethod
+    def midi_process_output(self) -> None:
+        """
+        Generate outgoing MIDI messages.
+
+        This runs in JACK's realtime thread.
+        """
+
+
+class MIDIOutput(JackHandler):
+    """
+    JACK handler sending MIDI output.
+
+    Note that the MIDI output buffers on this output port are cleared at the
+    start of its Jack processing: if your MIDI inputs need to enqueue output
+    commands, be sure to register your MIDI output before your MIDI inputs, so
+    that the output buffer is cleared *before* new commands are enqueued.
+    """
+
+    def __init__(self, name: str = "MIDI output") -> None:
+        """
+        Initialize a MIDI output port.
+
+        :param name: name of the MIDI output port handled by this handler
+        """
+        super().__init__(name=name)
+
+    @override
+    def register(self, client: "JackClient") -> None:
+        super().register(client)
+        port = self.jack_client.midi_outports.register(self.name)
+        assert isinstance(port, jack.OwnMidiPort)
+        self.port = port
+        self.midi_output_handlers: set[MIDIOutputHandler] = set()
+        self.midi_output_handlers_lock = threading.Lock()
+
+    def connect_to(self, port_name: str) -> bool:
+        """
+        Try to connect this output to the named port.
+
+        :returns: True if the port was found and connected, False otherwise
+        """
+        input_port: jack.MidiPort | None = None
+        for port in self.jack_client.get_ports(is_midi=True, is_output=False):
+            if port.shortname == port_name:
+                assert isinstance(port, jack.MidiPort)
+                input_port = port
+                break
+        if input_port is None:
+            return False
+        self.jack_client.connect(self.port, input_port)
+        return True
+
+    def add_handler(self, handler: MIDIOutputHandler) -> None:
+        """
+        Add a MIDI handler to be called in the JACK process function.
+
+        The function is idempotent: adding a handler multiple times is the same
+        as adding it only once.
+        """
+        with self.midi_output_handlers_lock:
+            if handler not in self.midi_output_handlers:
+                handler.register_output(self)
+                self.midi_output_handlers.add(handler)
+
+    def remove_handler(self, handler: MIDIOutputHandler) -> None:
+        """
+        Remove a MIDI handler.
+
+        The function is idempotent: removing a missing handler does nothing.
+        """
+        with self.midi_output_handlers_lock:
+            self.midi_output_handlers.discard(handler)
+
+    @override
+    def jack_process(self, frames: int) -> None:
+        self.port.clear_buffer()
+        with self.midi_output_handlers_lock:
+            for handler in self.midi_output_handlers:
+                handler.midi_process_output()
