@@ -218,12 +218,17 @@ class MIDIInput(JackHandler):
     """JACK handler dispatching MIDI input."""
 
     def __init__(
-        self, name: str = "MIDI input", connect_all_ports: bool | None = None
+        self,
+        name: str = "MIDI input",
+        connect_all_ports: bool | None = None,
+        process_when_no_messages: bool = False,
     ) -> None:
         """
         Initialize a MIDI input port.
 
         :param name: Pyeep JackHandler name.
+        :param process_when_no_messages: set to True to call MIDIOutputHandlers
+          also when there are no incoming messages
         """
         super().__init__(name=name)
         self.connect_all_ports: bool
@@ -237,6 +242,7 @@ class MIDIInput(JackHandler):
             self.connect_all_ports = True
         else:
             self.connect_all_ports = connect_all_ports
+        self.process_when_no_messages = process_when_no_messages
 
     @override
     def register(self, client: "JackClient") -> None:
@@ -298,7 +304,7 @@ class MIDIInput(JackHandler):
         frame_time = self.jack_client.last_frame_time
         for offset, indata in self.port.incoming_midi_events():
             messages.append(MIDIMessage(frame_time + offset, bytes(indata)))
-        if not messages:
+        if not self.process_when_no_messages and not messages:
             return
 
         with self.midi_handlers_lock:
