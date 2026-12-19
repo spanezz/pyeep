@@ -5,7 +5,7 @@ import inspect
 import logging
 import shlex
 import time as tm
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from types import GenericAlias, UnionType
 from typing import Any, override, Unpack
@@ -23,6 +23,7 @@ from prompt_toolkit.completion import WordCompleter
 from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
 from prompt_toolkit.layout import containers, controls
+from prompt_toolkit.layout.containers import AnyContainer
 from prompt_toolkit.layout.layout import Layout
 from prompt_toolkit.patch_stdout import patch_stdout
 from prompt_toolkit.styles import Style
@@ -262,13 +263,7 @@ class ApplicationAsyncCmd(AsyncCmd):
             completer=WordCompleter(list(self.commands.keys())),
         )
         self.cmdline.accept_handler = self.accept_line
-        root_container = containers.HSplit(
-            [
-                self.term_window,
-                widgets.HorizontalLine(),
-                self.cmdline,
-            ]
-        )
+        root_container = containers.HSplit(self.get_main_widgets())
         layout = Layout(root_container, focused_element=self.cmdline)
 
         kb = KeyBindings()
@@ -287,6 +282,13 @@ class ApplicationAsyncCmd(AsyncCmd):
             mouse_support=True,
             full_screen=True,
         )
+
+    def get_main_widgets(self) -> Sequence[AnyContainer]:
+        return [
+            self.term_window,
+            widgets.HorizontalLine(),
+            self.cmdline,
+        ]
 
     async def accept_line_async(self, line: str) -> None:
         self.term.add_line([("", f"> {line}")])
@@ -404,12 +406,15 @@ class ApplicationAsyncCmdLogHandler(logging.Handler):
         )
 
 
-class ApplicationAsyncCmdClientApp(ClientApp):
+class ApplicationAsyncCmdClientApp[T: AsyncCmd = AsyncCmd](ClientApp):
     """Client App with an ApplicationAsyncCmd interface."""
+
+    interface_class: type[T] = ApplicationAsyncCmd
+    interface: T
 
     def __init__(self, **kwargs: Unpack[BaseAppArgs]) -> None:
         super().__init__(**kwargs)
-        self.interface = ApplicationAsyncCmd(handler_object=self)
+        self.interface = self.interface_class(handler_object=self)
 
     @override
     @classmethod
