@@ -4,23 +4,28 @@ import asyncio
 import inspect
 import logging
 import shlex
+import datetime as dt
 import time as tm
+from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
+from functools import cached_property
 from pathlib import Path
 from types import GenericAlias, UnionType
 from typing import Any, override, Unpack
 
 import pydantic
+import prompt_toolkit
 from prompt_toolkit import (
     Application,
     PromptSession,
     application,
+    layout,
     widgets,
     print_formatted_text,
 )
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.completion import WordCompleter
-from prompt_toolkit.formatted_text import FormattedText
+from prompt_toolkit.formatted_text import FormattedText, StyleAndTextTuples
 from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
 from prompt_toolkit.layout import containers, controls
 from prompt_toolkit.layout.containers import AnyContainer
@@ -219,27 +224,203 @@ class PromptSessionAsyncCmd(AsyncCmd):
         print(message)
 
 
-class MessagesControl(controls.FormattedTextControl):
-    """Display a scrolling line-based list of messages."""
+class EventDisplayEntry(abc.ABC):
+    """A renderable event to display in an EventDisplay."""
+
+    #: Rendered content for this event
+    rendered: StyleAndTextTuples
+
+    #: Event timestamp
+    timestamp: float
+
+    def maybe_extend(self, other: "EventDisplayEntry") -> bool:
+        """
+        Try to update this event with information from another.
+
+        :returns: True if it worked, False if the events are incompatible
+        """
+        return False
+
+
+class EventDisplayLine(EventDisplayEntry):
+    """Display a line of pre-rendered contents."""
+
+    def __init__(self, line: StyleAndTextTuples) -> None:
+        self.rendered = line
+        self.timestamp = tm.time()
+
+
+class EventDisplayCached(EventDisplayEntry, abc.ABC):
+    """Use a @cached_property for rendered contents."""
+
+    def clear_cache(self) -> None:
+        """Clear the rendered cached property."""
+        if hasattr(self, "rendered"):
+            delattr(self, "rendered")
+
+    @abc.abstractmethod
+    def do_render(self) -> StyleAndTextTuples:
+        """Perform rendering."""
+
+    @cached_property
+    def rendered(self) -> StyleAndTextTuples:
+        return self.do_render()
+
+
+class EventDisplayExtendable(EventDisplayCached, abc.ABC):
+    """Event display that can be merged."""
 
     def __init__(self) -> None:
-        super().__init__()
-        self.term_lines: list[list[tuple[str, str]]] = []
+        self.count = 1
 
-    def add_line(self, line: list[tuple[str, str]]) -> None:
-        self.term_lines.append(line)
+    def can_merge(self, other: "EventDisplayEntry") -> bool:
+        return isinstance(other, self.__class__)
+
+    def merge(self, other: "EventDisplayExtendable") -> None:
+        """Merge with another event."""
+        self.count += other.count
+        self.timestamp = other.timestamp
+        self.clear_cache()
+
+    @override
+    def maybe_extend(self, other: "EventDisplayEntry") -> bool:
+        if not self.can_merge(other):
+            return False
+        self.merge(other)
+        return True
+
+
+class EventDisplayLogRecord(EventDisplayExtendable):
+    def __init__(self, record: logging.LogRecord, message: str) -> None:
+        super().__init__()
+        self.record = record
+        self.timestamp = record.created
+        self.message = message
+
+    @override
+    def do_render(self) -> StyleAndTextTuples:
+        level_name = self.record.levelname
+
+        result: StyleAndTextTuples = [
+            (
+                "class:log-time",
+                tm.strftime("%H:%M:%S", tm.localtime(self.record.created)),
+            ),
+            ("", " "),
+            ("class:log-name", self.record.name),
+            ("", " "),
+            (
+                "class:log-path",
+                f"{self.record.filename}:{self.record.lineno}",
+            ),
+            ("", " "),
+            (f"class:log-level-{level_name.lower()}", level_name),
+            ("", " "),
+            ("", self.message),
+        ]
+        if self.count > 1:
+            result.append(("", f"[{self.count}]"))
+        return result
+
+    @override
+    def can_merge(self, other: "EventDisplayEntry") -> bool:
+        if not isinstance(other, EventDisplayLogRecord):
+            return False
+        if (tag := getattr(self.record, "tag", None)) is None:
+            return False
+        if (other_tag := getattr(other.record, "tag", None)) is None:
+            return False
+        if tag != other_tag:
+            return False
+        return True
+
+    @override
+    def merge(self, other: EventDisplayExtendable) -> None:
+        super().merge(other)
+        assert isinstance(other, EventDisplayLogRecord)
+        self.record = other.record
+        self.message = other.message
+
+
+class EventDisplay:
+    """Display a scrolling log of events."""
+
+    container_style: str = ""
+    show_scrollbar: bool = True
+
+    def __init__(self, merge_window_size: int = 0) -> None:
+        # Control and window.
+        self.control = controls.FormattedTextControl(
+            self._render, focusable=False
+        )
+        self.window = containers.Window(
+            content=self.control,
+            style=self.container_style,
+            right_margins=[
+                layout.margins.ConditionalMargin(
+                    margin=layout.margins.ScrollbarMargin(display_arrows=True),
+                    filter=prompt_toolkit.filters.Condition(
+                        lambda: self.show_scrollbar
+                    ),
+                ),
+            ],
+            dont_extend_height=False,
+        )
+        self.merge_window_size = merge_window_size
         # TODO: clip to the actual term window height
         # TODO: or clip to the screen height if we cannot get the term window
         #       height
-        self.term_lines = self.term_lines[-50:]
-        contents: list[tuple[str, str]] = []
-        for line in self.term_lines:
-            contents.extend(line)
-            contents.append(("", "\n"))
-        contents.append(("[SetCursorPosition]", ""))
-        self.text = contents
+        # TODO: recreate the deque with a different maxlen if the window height
+        #       has changed
+        self.events: deque[EventDisplayEntry] = deque(maxlen=100)
+
+    def _render(self) -> StyleAndTextTuples:
+        result: StyleAndTextTuples = []
+        for event in self.events:
+            result.extend(event.rendered)
+            result.append(("", "\n"))
+        result.append(("[SetCursorPosition]", ""))
+        return result
+
+    def maybe_extend(self, event: EventDisplayEntry) -> bool:
+        """Try extending the last entries with a new event."""
+        if self.merge_window_size == 0:
+            return False
+
+        # Try the last 3 events
+        sort_window_size: int
+        for i in range(min(self.merge_window_size, len(self.events))):
+            logged_event = self.events[-1 - i]
+            if logged_event.maybe_extend(event):
+                sort_window_size = i + 1
+                break
+        else:
+            return False
+
+        if sort_window_size > 1:
+            # We extended one of the last entries: sort the affected tail
+            sort_window: list[EventDisplayEntry] = [
+                self.events.pop() for _ in range(sort_window_size)
+            ]
+            sort_window.sort(key=lambda e: e.timestamp)
+            self.events.extend(sort_window)
+
+        return True
+
+    def add_event(self, event: EventDisplayEntry) -> None:
+        if not self.maybe_extend(event):
+            self.events.append(event)
+        self._invalidate()
+
+    def add_line(self, line: StyleAndTextTuples) -> None:
+        self.add_event(EventDisplayLine(line))
+
+    def _invalidate(self) -> None:
         if app := application.current.get_app_or_none():
             app.invalidate()
+
+    def __pt_container__(self) -> containers.Container:
+        return self.window
 
 
 class ApplicationAsyncCmd(AsyncCmd):
@@ -252,8 +433,7 @@ class ApplicationAsyncCmd(AsyncCmd):
         :param handler_object: object that will be used to lookup cmd_* methods
         """
         super().__init__(handler_object=handler_object)
-        self.term = MessagesControl()
-        self.term_window = containers.Window(content=self.term)
+        self.term = EventDisplay()
         self.cmdline = widgets.TextArea(
             height=1,
             prompt=self.prompt,
@@ -285,7 +465,7 @@ class ApplicationAsyncCmd(AsyncCmd):
 
     def get_main_widgets(self) -> Sequence[AnyContainer]:
         return [
-            self.term_window,
+            self.term,
             widgets.HorizontalLine(),
             self.cmdline,
         ]
@@ -373,7 +553,7 @@ class ApplicationAsyncCmdLogHandler(logging.Handler):
     """Log handler for colored log output."""
 
     def __init__(
-        self, level: int | str = logging.NOTSET, *, term: MessagesControl
+        self, level: int | str = logging.NOTSET, *, term: EventDisplay
     ) -> None:
         super().__init__(level)
         self.term = term
@@ -381,29 +561,7 @@ class ApplicationAsyncCmdLogHandler(logging.Handler):
     @override
     def emit(self, record: logging.LogRecord) -> None:
         message = self.format(record)
-
-        time = (
-            "class:log-time",
-            tm.strftime("%H:%M:%S", tm.localtime(record.created)),
-        )
-        logname = ("class:log-name", record.name)
-        fname = ("class:log-path", f"{record.filename}:{record.lineno}")
-        level_name = record.levelname
-        level = (f"class:log-level-{level_name.lower()}", level_name)
-
-        self.term.add_line(
-            [
-                time,
-                ("", " "),
-                logname,
-                ("", " "),
-                fname,
-                ("", " "),
-                level,
-                ("", " "),
-                ("", message),
-            ]
-        )
+        self.term.add_event(EventDisplayLogRecord(record, message))
 
 
 class ApplicationAsyncCmdClientApp[T: AsyncCmd = AsyncCmd](ClientApp):

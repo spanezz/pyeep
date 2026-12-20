@@ -56,6 +56,10 @@ class ColoredLogHandler(logging.Handler):
 class AppEvent:
     """Base class for events used to control app flow."""
 
+    @override
+    def __repr__(self) -> str:
+        return f"{self.__class__.__name__}:{self}"
+
 
 class AppEventShutdown(AppEvent):
     """App shutdown requested."""
