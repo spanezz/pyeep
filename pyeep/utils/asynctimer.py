@@ -29,3 +29,21 @@ async def beat_timer(interval_ns: int) -> AsyncGenerator[int]:
         await asyncio.sleep((next_ns - now_ns) / 1_000_000_000)
         yield skipped
         last_ns = next_ns
+
+
+class NondriftingWait:
+    """
+    Jump through a sequence of timestamped events, without clock drift.
+    """
+
+    def __init__(self) -> None:
+        self.initial_ns: int = tm.monotonic_ns()
+
+    def skip_until(self, next_time_ns: int) -> None:
+        self.initial_ns -= next_time_ns
+
+    async def sleep_until(self, next_time_ns: int) -> None:
+        next_ns = self.initial_ns + next_time_ns
+        now_ns = tm.monotonic_ns()
+        if next_ns > now_ns:
+            await asyncio.sleep((next_ns - now_ns) / 1_000_000_000)
